@@ -20,6 +20,34 @@ Matrix = np.ndarray[Tuple[int, int], np.dtype[T]]
 Tensor = np.ndarray[Tuple[int, ...], np.dtype[T]]
 
 
+def estimate_stable_dt(
+    ship_speed: float,
+    L: float,
+    max_courant_number: float = 0.1,
+    min_speed_threshold: float = 0.1,
+    default_dt: float = 0.2,
+    min_dt: float = 0.05,
+    max_dt: float = 5.0,
+) -> float:
+    """Stable simulation timestep from the Courant (CFL) condition.
+
+    See `Ship.estimate_dt` for the meaning of the parameters.
+    """
+    # If speed is below the threshold, use the default dt
+    if ship_speed < min_speed_threshold:
+        return default_dt
+
+    # The CFL condition is dt <= C * dx / u, where C is the Courant number,
+    # dx the characteristic length (L) and u the ship's speed
+    dt_from_cfl = (max_courant_number * L) / ship_speed
+
+    # Ensure the calculated dt is not excessively small
+    dt = max(dt_from_cfl, min_dt)
+    # Don't make dt too big, e.g. if we need output at a certain time
+    dt = min(dt, max_dt)
+    return dt
+
+
 class Ship:
     def __init__(
         self,
@@ -352,24 +380,15 @@ class Ship:
             float: The estimated stable timestep 'dt' in seconds.
 
         """
-        ship_speed = self.state.get("speed_over_ground", 0.0)
-
-        # If speed is below the threshold, use the default dt
-        if ship_speed < min_speed_threshold:
-            return default_dt
-
-        # --- Calculate dt based on the Courant (CFL) Condition ---
-        # The CFL condition is dt <= C * dx / u, where:
-        #   C = Courant Number
-        #   dx = characteristic length (self.L)
-        #   u = ship's speed
-        dt_from_cfl = (max_courant_number * self.L) / ship_speed
-
-        # Ensure the calculated dt is not excessively small
-        dt = max(dt_from_cfl, min_dt)
-        # Don't make dt too big, e.g. if we need output at a certain time
-        dt = min(dt, max_dt)
-        return dt
+        return estimate_stable_dt(
+            self.state.get("speed_over_ground", 0.0),
+            self.L,
+            max_courant_number=max_courant_number,
+            min_speed_threshold=min_speed_threshold,
+            default_dt=default_dt,
+            min_dt=min_dt,
+            max_dt=max_dt,
+        )
 
     def plot(self, ax):
         ax.plot(self.state["x"], self.state["y"], "o", label="ship")
