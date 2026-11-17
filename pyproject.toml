@@ -31,3 +31,8 @@ module-name = "ship_inverse_control"
 
 [tool.uv.sources]
 python-vehicle-simulator = { git = "https://github.com/Deltares-research/PythonVehicleSimulator" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

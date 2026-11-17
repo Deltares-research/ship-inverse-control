@@ -4,18 +4,18 @@ import functools
 import logging
 import math
 import uuid
-from typing import Optional, Callable
+from typing import Callable, Optional
 
 import geopandas as gpd
 import movingpandas as mpd
 import numpy as np
 import pandas as pd
+import python_vehicle_simulator.lib
 import scipy.interpolate
 import shapely
 from scipy.optimize import minimize
+from ship_inverse_control.ships import Ship, estimate_stable_dt
 from tqdm.auto import tqdm
-
-from ship_inverse_control.ships import Ship
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,10 @@ def create_ship_from_trajectory(
     if pd.isna(ship_length) or ship_length == 0:
         ship_length = 50
 
+    ship_width = start_row.get("beam", 7)
+    if pd.isna(ship_width) or ship_width == 0:
+        ship_width = 7
+
     # Extract current data if provided
     if get_current_for_trajectory is not None:
         V_current, beta_current = get_current_for_trajectory(trajectory=traj)
@@ -78,6 +82,7 @@ def create_ship_from_trajectory(
         speed_over_ground=sog_ms,
         heading=heading_rad,
         L=float(ship_length),
+        B=float(ship_width),
         V_current=V_current,
         beta_current=beta_current,
         start_time=start_time,
@@ -432,6 +437,225 @@ def evaluate_trajectory_imitation(
     return error
 
 
+class FastTrajectoryObjective:
+    """Evaluates the same error as `evaluate_trajectory_imitation`, without pandas.
+
+    The reference implementation (`simulate_ship_maneuver` followed by
+    `calculate_trajectory_error`) builds a logbook, a GeoDataFrame and a
+    movingpandas Trajectory on every call. This class performs exactly the same
+    simulation (same stepping, same dynamics) on plain numpy arrays and
+    precomputes everything that only depends on the reference trajectory.
+
+    Two properties of the reference are used (and reproduced):
+
+    * The simulation ends exactly on every reference timestamp, so resampling
+      the simulated trajectory to the reference timestamps just selects the
+      state at the end of each interval.
+    * movingpandas computes `speed` and `direction` between consecutive
+      logbook rows (i.e. simulation substeps), with the first row copying the
+      second. The values at an interval end therefore come from its last
+      substep.
+
+    The ship is only read at construction time, so it can be used afterwards
+    (e.g. to produce the full logbook).
+    """
+
+    def __init__(
+        self,
+        ship: Ship,
+        true_trajectory: mpd.Trajectory,
+        projection_time_seconds: float = 3,
+        trajectory_weight: float = 1,
+        direction_weight: float = 1,
+        heading_weight: float = 1,
+        last_weight: float = 1,
+    ):
+        expected_df = true_trajectory.df
+        total_time = (
+            true_trajectory.get_end_time() - true_trajectory.get_start_time()
+        ).total_seconds()
+        self._trivial = expected_df.empty or total_time <= 0 or len(expected_df) < 2
+        if self._trivial:
+            return
+
+        for column in ("speed", "direction", "heading"):
+            assert column in expected_df.columns, f"{column} is not in the trajectory"
+
+        index = expected_df.index
+        self._durations = np.asarray((index[1:] - index[:-1]).total_seconds(), float)
+
+        self._projection_time = projection_time_seconds
+        self._weights = (
+            trajectory_weight,
+            direction_weight,
+            heading_weight,
+            last_weight,
+        )
+
+        # Everything on the reference side is constant during an optimization.
+        self._x_expected = expected_df.geometry.x.to_numpy(float)
+        self._y_expected = expected_df.geometry.y.to_numpy(float)
+        speed_expected = expected_df["speed"].to_numpy(float)
+        self._x_direction_expected, self._y_direction_expected = self._project(
+            self._x_expected,
+            self._y_expected,
+            speed_expected,
+            np.deg2rad(expected_df["direction"].to_numpy(float)),
+        )
+        self._x_heading_expected, self._y_heading_expected = self._project(
+            self._x_expected,
+            self._y_expected,
+            speed_expected,
+            np.deg2rad(expected_df["heading"].to_numpy(float)),
+        )
+
+        # Initial state of the ship (copied: the simulation mutates eta in place).
+        state = ship.state
+        self._vehicle = state["vehicle"]
+        self._L = ship.L
+        self._eta0 = np.array(state["eta"], dtype=float)
+        self._nu0 = np.array(state["nu"], dtype=float)
+        self._u_actual0 = np.array(state["u_actual"], dtype=float)
+        self._speed0 = float(state["speed_over_ground"])
+
+    def _project(self, x, y, speed, angle):
+        """Project points forward along `angle` (rad, clockwise from north)."""
+        distance = speed * self._projection_time
+        return x + distance * np.sin(angle), y + distance * np.cos(angle)
+
+    def _simulate(self, rudder_angle: float, tau_X: float):
+        """Simulate and return the state at the end of every reference interval.
+
+        Returns x, y, psi, speed and direction (rad) with one entry per
+        reference timestamp.
+        """
+        vehicle = self._vehicle
+        dynamics = vehicle.dynamics
+        attitude_euler = python_vehicle_simulator.lib.attitudeEuler
+        vehicle.tau_X = tau_X
+
+        eta = self._eta0.copy()
+        nu = self._nu0
+        u_actual = self._u_actual0
+        u_control = np.array([rudder_angle])
+        L = self._L
+        speed = self._speed0
+
+        n = len(self._durations) + 1
+        x = np.empty(n)
+        y = np.empty(n)
+        psi = np.empty(n)
+        # position and time before the last substep of each interval
+        x_before = np.empty(n)
+        y_before = np.empty(n)
+        t_before = np.empty(n)
+        t_end = np.empty(n)
+
+        t = 0.0
+        x_last, y_last, t_last = eta[1], eta[0], 0.0
+        x[0], y[0], psi[0] = eta[1], eta[0], eta[5]
+        first_step = None
+        # In the reference logbook the stored `eta` arrays are mutated in place
+        # by the next `Ship.update`, so the heading of a row is the heading after
+        # the *next* substep (except for the final row). Reproduced here so the
+        # objective stays identical; `pending` is the row waiting for that value.
+        pending = None
+
+        for i, duration in enumerate(self._durations, start=1):
+            simulated = 0.0
+            while simulated < duration:
+                dt = min(estimate_stable_dt(speed, L), duration - simulated)
+                if dt <= 0:
+                    break
+
+                x_last, y_last, t_last = eta[1], eta[0], t
+                nu, u_actual = dynamics(eta, nu, u_actual, u_control, dt)
+                eta = attitude_euler(eta, nu, dt)
+                t += dt
+                simulated += dt
+
+                if first_step is None:
+                    first_step = (eta[1], eta[0], t)
+
+                psi_now = eta[5]
+                if pending is not None:
+                    psi[pending] = psi_now
+                    pending = None
+                v_north = nu[0] * math.cos(psi_now) - nu[1] * math.sin(psi_now)
+                v_east = nu[0] * math.sin(psi_now) + nu[1] * math.cos(psi_now)
+                speed = math.sqrt(v_north**2 + v_east**2)
+
+            x[i], y[i], psi[i] = eta[1], eta[0], eta[5]
+            pending = i
+            x_before[i], y_before[i], t_before[i], t_end[i] = x_last, y_last, t_last, t
+
+        # The first row copies the speed/direction of the second row (the first substep).
+        if first_step is None:
+            first_step = (x[0], y[0], 0.0)
+        x_before[0], y_before[0], t_before[0] = x[0], y[0], 0.0
+        t_end[0] = first_step[2]
+        x_after = x.copy()
+        y_after = y.copy()
+        x_after[0], y_after[0] = first_step[0], first_step[1]
+
+        # movingpandas works with timestamps rounded to microseconds
+        delta_t = (np.rint(t_end * 1e6) - np.rint(t_before * 1e6)) / 1e6
+        dx = x_after - x_before
+        dy = y_after - y_before
+        stationary = (dx == 0) & (dy == 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            speed_obs = np.where(
+                stationary | (delta_t == 0), 0.0, np.hypot(dx, dy) / delta_t
+            )
+        direction_obs = np.where(stationary, 0.0, np.arctan2(dx, dy))
+
+        return x, y, psi, speed_obs, direction_obs
+
+    def __call__(self, rudder_angle: float, tau_X: float) -> float:
+        if self._trivial:
+            return 0.0
+
+        x, y, psi, speed, direction = self._simulate(rudder_angle, tau_X)
+
+        trajectory_distances = np.hypot(x - self._x_expected, y - self._y_expected)
+
+        x_dir, y_dir = self._project(x, y, speed, direction)
+        direction_distances = np.hypot(
+            x_dir - self._x_direction_expected, y_dir - self._y_direction_expected
+        )
+
+        x_head, y_head = self._project(x, y, speed, psi)
+        heading_distances = np.hypot(
+            x_head - self._x_heading_expected, y_head - self._y_heading_expected
+        )
+
+        trajectory_rmse = np.sqrt(np.mean(trajectory_distances**2))
+        direction_rmse = np.sqrt(np.mean(direction_distances**2))
+        heading_rmse = np.sqrt(np.mean(heading_distances**2))
+        last_rmse = np.sqrt(
+            (
+                trajectory_distances[-1] ** 2
+                + direction_distances[-1] ** 2
+                + heading_distances[-1] ** 2
+            )
+            / 3
+        )
+
+        trajectory_weight, direction_weight, heading_weight, last_weight = self._weights
+        sum_weights = (
+            trajectory_weight + direction_weight + heading_weight + last_weight
+        )
+        return float(
+            (
+                trajectory_weight * trajectory_rmse
+                + direction_weight * direction_rmse
+                + heading_weight * heading_rmse
+                + last_weight * last_rmse
+            )
+            / sum_weights
+        )
+
+
 def find_optimal_controls_for_trajectory(
     true_trajectory: mpd.Trajectory,
     action_timestep: int = 30,
@@ -510,19 +734,18 @@ def find_optimal_controls_for_trajectory(
 
         # 3. Define the objective function for the optimization
         #    This function will be minimized to find the best rudder and engine settings.
+        #    It gives the same values as `evaluate_trajectory_imitation`, but much
+        #    faster, and does not alter the ship's state.
+        imitation_error = FastTrajectoryObjective(ship, traj_segment)
+
         def objective_func(args):
             rudder_angle, tau_X = args
-            tau_X = tau_X * tau_X_scale
-            result = evaluate_trajectory_imitation(
-                tau_X=tau_X,
-                rudder_angle=rudder_angle,
-                true_trajectory=traj_segment,
-                ship=ship,
-                make_copy=True,  # Use a copy to not alter the ship's state during optimization
-            )
-            return result
+            return imitation_error(rudder_angle, tau_X * tau_X_scale)
 
         def callback(intermediate_result):
+            if not logger.isEnabledFor(logging.DEBUG):
+                return
+
             rudder_angle, tau_X = intermediate_result.x
 
             logger.debug(
@@ -545,17 +768,19 @@ def find_optimal_controls_for_trajectory(
 
         best_rudder_angle, best_tau_X = result.x
 
-        # resail the trajectory to store the logbook
-        ship = create_ship_from_trajectory(
-            traj_segment, get_current_for_trajectory=get_current_for_trajectory
-        )
-        evaluate_trajectory_imitation(
-            tau_X=best_tau_X,
-            rudder_angle=best_rudder_angle,
-            true_trajectory=traj_segment,
-            ship=ship,
-            make_copy=False,  # Do not use a copy, so we save the logbook
-        )
+        # resail the trajectory to store the logbook. The objective only read
+        # the initial state of the ship, so it can be used as is.
+        total_time = (
+            traj_segment.get_end_time() - traj_segment.get_start_time()
+        ).total_seconds()
+        if total_time > 0:
+            simulate_ship_maneuver(
+                ship=ship,
+                rudder_angle=best_rudder_angle,
+                tau_X=best_tau_X,
+                timesteps=traj_segment.df.index,
+                make_copy=False,  # Do not use a copy, so we save the logbook
+            )
 
         trajectory = ship.trajectory
         trajectory.df["tau_X"] = best_tau_X * tau_X_scale
@@ -563,6 +788,8 @@ def find_optimal_controls_for_trajectory(
         trajectory.df["iteration"] = i
         trajectory.df["V_current"] = ship.V_current
         trajectory.df["beta_current"] = ship.beta_current
+        trajectory.df["B"] = float(ship.B)
+        trajectory.df["L"] = float(ship.L)
 
         # Store the optimal settings for this timestep
         control_solutions.append(
