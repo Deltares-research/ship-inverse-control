@@ -83,6 +83,7 @@ def create_ship_from_trajectory(
         heading=heading_rad,
         L=float(ship_length),
         B=float(ship_width),
+        T=3,
         V_current=V_current,
         beta_current=beta_current,
         start_time=start_time,
@@ -661,6 +662,7 @@ def find_optimal_controls_for_trajectory(
     action_timestep: int = 30,
     get_current_for_trajectory: Optional[Callable[[mpd.Trajectory], tuple]] = None,
     tqdm_disable=False,
+    time_tolerance: float = 1.0,
 ):
     """
     Determines the optimal rudder angle and engine thrust (tau_X) at each
@@ -679,11 +681,21 @@ def find_optimal_controls_for_trajectory(
         true_trajectory: The MovingPandas trajectory to be imitated.
         action_timestep: The duration in seconds for each control decision
                          (rudder and engine setting).
+        time_tolerance: Observations up to this many seconds outside a
+                        segment's boundaries still belong to the segment.
+                        Timestamps are rarely exactly on the `action_timestep`
+                        grid; without a tolerance a boundary observation that
+                        is a fraction of a second off belongs to only one of
+                        the two neighbouring segments, leaving holes between
+                        the simulated segments. Keep this small, so the
+                        segments stay (almost) exactly `action_timestep` long.
 
     Returns:
         A list of dictionaries, where each dictionary contains the optimal
         'rudder_angle' and 'tau_X' for a timestep.
     """
+
+    tolerance = pd.Timedelta(seconds=time_tolerance)
 
     # Store the results of each optimization step
     control_solutions = []
@@ -693,15 +705,16 @@ def find_optimal_controls_for_trajectory(
     end_time = true_trajectory.get_end_time()
 
     time_steps = pd.date_range(
-        start=start_time, end=end_time, freq=f"{action_timestep}s"
+        start=start_time, end=end_time + tolerance, freq=f"{action_timestep}s"
     )
 
     tau_X_scale = 100_000
     # Initial guesses for the optimization
-    initial_guess = [
+    default_guess = [
         0.0,
         1e5 / tau_X_scale,
     ]  # [rudder_angle_rad, tau_X_newtons / 100_000]
+    initial_guess = list(default_guess)
 
     # Define the bounds for the optimization
     # Rudder angle: -30 to 30 degrees, converted to radians
@@ -720,10 +733,16 @@ def find_optimal_controls_for_trajectory(
         try:
             # Extract the portion of the trajectory for the current timestep
             traj_segment = true_trajectory.get_segment_between(
-                segment_start_time, segment_end_time
+                segment_start_time - tolerance, segment_end_time + tolerance
             )
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, RuntimeError):
             # If the segment is invalid, skip to the next one
+            logger.warning(
+                "skipping segment %s (%s - %s): fewer than two observations",
+                i,
+                segment_start_time,
+                segment_end_time,
+            )
             continue
 
         # Instantiate ship
@@ -756,15 +775,31 @@ def find_optimal_controls_for_trajectory(
                 intermediate_result.fun,
             )
 
-        # 4. Run the optimization to find the best parameters
-        result = minimize(
-            objective_func,
-            initial_guess,
-            bounds=bounds,
-            method="L-BFGS-B",  # A good method for bounded problems
-            options={"eps": 1e-5, "ftol": 1e-5},
-            callback=callback,
-        )
+        # 4. Run the optimization to find the best parameters.
+        #    The objective is slightly noisy (adaptive substeps, microsecond
+        #    rounding), so the finite-difference step must be much larger than
+        #    1e-5: with it L-BFGS-B regularly fails in its first line search and
+        #    returns the initial guess.
+        #    The objective also has local minima (e.g. a full rudder with too
+        #    little thrust), where L-BFGS-B converges happily. The previous
+        #    solution is only a warm start, so it is combined with a fixed
+        #    neutral start; otherwise a bad solution is inherited by every
+        #    following segment.
+        starts = [default_guess]
+        if initial_guess != default_guess:
+            starts.insert(0, initial_guess)
+        result = None
+        for start in starts:
+            candidate = minimize(
+                objective_func,
+                start,
+                bounds=bounds,
+                method="L-BFGS-B",  # A good method for bounded problems
+                options={"eps": 1e-3, "ftol": 1e-5},
+                callback=callback,
+            )
+            if result is None or candidate.fun < result.fun:
+                result = candidate
 
         best_rudder_angle, best_tau_X = result.x
 
@@ -777,7 +812,7 @@ def find_optimal_controls_for_trajectory(
             simulate_ship_maneuver(
                 ship=ship,
                 rudder_angle=best_rudder_angle,
-                tau_X=best_tau_X,
+                tau_X=best_tau_X * tau_X_scale,
                 timesteps=traj_segment.df.index,
                 make_copy=False,  # Do not use a copy, so we save the logbook
             )

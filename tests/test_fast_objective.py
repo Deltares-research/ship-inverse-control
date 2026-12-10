@@ -73,3 +73,39 @@ def test_find_optimal_controls_for_trajectory():
         assert imitation.index[-1] == segment.df.index[-1]
         assert (imitation["rudder_angle"] == solution["rudder_angle"]).all()
         assert (imitation["tau_X"] == solution["tau_X"]).all()
+
+
+def _jittered(traj, jitter_s, seed=0):
+    import movingpandas as mpd
+    import pandas as pd
+
+    rng = np.random.default_rng(seed)
+    df = traj.df.copy()
+    df.index = df.index + pd.to_timedelta(rng.uniform(-jitter_s, jitter_s, len(df)), unit="s")
+    return mpd.Trajectory(df.sort_index(), traj_id="jittered")
+
+
+def _uncovered_seconds(solutions):
+    ends = [s["traj_segment"].df.index[-1] for s in solutions]
+    starts = [s["traj_segment"].df.index[0] for s in solutions]
+    return [(b - a).total_seconds() for a, b in zip(ends[:-1], starts[1:])]
+
+
+def test_segments_tile_when_timestamps_are_slightly_off_grid():
+    traj, _ = make_synthetic_trajectory(
+        n_actions=6, ais_interval=(10.0, 10.0001), seed=3
+    )
+    traj = _jittered(traj, jitter_s=0.2)
+
+    solutions = find_optimal_controls_for_trajectory(traj, tqdm_disable=True)
+
+    assert [s["iteration"] for s in solutions] == list(range(6))
+    # no holes between consecutive segments beyond the tolerance
+    assert all(abs(gap) <= 1.0 for gap in _uncovered_seconds(solutions))
+
+    untolerated = find_optimal_controls_for_trajectory(
+        traj, tqdm_disable=True, time_tolerance=0.0
+    )
+    assert max(_uncovered_seconds(untolerated), default=0.0) >= 10.0 or len(
+        untolerated
+    ) < len(solutions)
