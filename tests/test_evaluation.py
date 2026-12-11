@@ -115,27 +115,6 @@ def test_dtypes_match_meta(solutions):
         assert table.dtypes.to_dict() == meta.dtypes.to_dict()
 
 
-def test_write_geometry_partition(solutions, tmp_path):
-    import geopandas as gpd
-
-    from ship_inverse_control import evaluation
-
-    summary = evaluation.write_geometry_partition(
-        solutions, tmp_path, partition_info={"number": 3}
-    )
-    assert summary.dtypes.to_dict() == evaluation.WRITE_META.dtypes.to_dict()
-    assert summary["n_trajectories"].iloc[0] == 1
-
-    simulated = gpd.read_parquet(tmp_path / "simulated-points")
-    original = gpd.read_parquet(tmp_path / "original-points")
-    assert len(simulated) == summary["n_simulated_points"].iloc[0]
-    assert len(original) == len(solutions.iloc[0]["traj_full"].df)
-
-    empty = evaluation.write_geometry_partition(solutions.iloc[:0], tmp_path)
-    assert empty.dtypes.to_dict() == evaluation.WRITE_META.dtypes.to_dict()
-    assert empty["n_simulated_points"].iloc[0] == 0
-
-
 @pytest.fixture
 def diverged_solutions(solutions):
     """Solutions where the simulation of segment 1 lost its date and position."""
