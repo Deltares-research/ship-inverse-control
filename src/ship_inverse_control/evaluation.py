@@ -2,12 +2,10 @@
 
 The input of most functions is a "solutions" dataframe, with one row per
 optimized segment and the columns `SOLUTION_COLUMNS` of
-`apply_inverse_modelling.ipynb` (`traj_full`, `traj_segment` and
+`ship_inverse_control.pipeline` (`traj_full`, `traj_segment` and
 `traj_imitation` hold movingpandas trajectories). If it has no `traj_id`
 column, the id is taken from `traj_full`.
 """
-
-import pathlib
 
 import geopandas as gpd
 import matplotlib.pyplot as plt
@@ -56,12 +54,6 @@ ERROR_DTYPES = {
     "heading_error_deg": "float64",
     "speed_error_ms": "float64",
 }
-WRITE_DTYPES = {
-    "partition": "int64",
-    "n_trajectories": "int64",
-    "n_simulated_points": "int64",
-    "n_original_points": "int64",
-}
 
 
 def _empty(dtypes: dict) -> pd.DataFrame:
@@ -70,7 +62,6 @@ def _empty(dtypes: dict) -> pd.DataFrame:
 
 SEGMENT_META = _empty(SEGMENT_DTYPES)
 ERROR_META = _empty(ERROR_DTYPES)
-WRITE_META = _empty(WRITE_DTYPES)
 
 # Columns of the simulated logbook that are arrays, and do not fit in parquet.
 _ARRAY_COLUMNS = ["eta", "nu"]
@@ -217,8 +208,12 @@ def _segment_errors(
     def column(df, name):
         return df[name].to_numpy(dtype=float) if name in df else np.nan
 
-    dx = observed.geometry.x.to_numpy() - simulated_values(matched.geometry.x.to_numpy())
-    dy = observed.geometry.y.to_numpy() - simulated_values(matched.geometry.y.to_numpy())
+    dx = observed.geometry.x.to_numpy() - simulated_values(
+        matched.geometry.x.to_numpy()
+    )
+    dy = observed.geometry.y.to_numpy() - simulated_values(
+        matched.geometry.y.to_numpy()
+    )
     simulated_heading = simulated_values(column(matched, "heading"))
     simulated_speed = simulated_values(column(matched, "speed"))
 
@@ -228,11 +223,12 @@ def _segment_errors(
             "seconds_since_init": (observed.index - init_time).total_seconds(),
             "distance_m": np.hypot(dx, dy),
             # wrapped to [-180, 180)
-            "heading_error_deg": (
-                simulated_heading - column(observed, "heading") + 180
-            )
+            "heading_error_deg": (simulated_heading - column(observed, "heading") + 180)
             % 360
             - 180,
+            "abs_heading_error_deg": np.abs(
+                simulated_heading - column(observed, "heading") + 180 % 360 - 180
+            ),
             "speed_error_ms": simulated_speed - column(observed, "speed"),
         }
     )
@@ -295,44 +291,6 @@ def compute_distance_errors(
     return _with_dtypes(errors, ERROR_DTYPES)
 
 
-def write_geometry_partition(
-    solutions: pd.DataFrame, output_dir, partition_info=None
-) -> pd.DataFrame:
-    """Write the simulated and original points of `solutions` to GeoParquet.
-
-    Meant for `map_partitions` of dask (with `meta=WRITE_META`): the
-    geometries are written by the workers, one file per partition, in the
-    subdirectories `simulated-points` and `original-points` of `output_dir`.
-    The columns of those tables depend on the AIS data, so they are not
-    returned, which would require writing down their metadata. Every
-    trajectory must be in a single partition. Returns a summary of what was
-    written, with the dtypes of `WRITE_META`.
-    """
-    number = partition_info["number"] if partition_info else 0
-    summary = {
-        "partition": number,
-        "n_trajectories": 0,
-        "n_simulated_points": 0,
-        "n_original_points": 0,
-    }
-    if len(solutions) > 0:
-        simulated = extract_simulated_points(solutions)
-        original = extract_original_points(solutions)
-        for name, points in [
-            ("simulated-points", simulated),
-            ("original-points", original),
-        ]:
-            path = pathlib.Path(output_dir) / name
-            path.mkdir(parents=True, exist_ok=True)
-            points.to_parquet(path / f"part-{number:05d}.parquet")
-        summary.update(
-            n_trajectories=original["traj_id"].nunique(),
-            n_simulated_points=len(simulated),
-            n_original_points=len(original),
-        )
-    return _with_dtypes(pd.DataFrame([summary]), WRITE_DTYPES)
-
-
 def evaluate_solutions(solutions: pd.DataFrame, **kwargs) -> dict:
     """Everything needed to evaluate the solutions of one or more trajectories."""
     return {
@@ -343,9 +301,7 @@ def evaluate_solutions(solutions: pd.DataFrame, **kwargs) -> dict:
     }
 
 
-def summarize(
-    df: pd.DataFrame, column: str = "distance_m", by=None
-) -> pd.DataFrame:
+def summarize(df: pd.DataFrame, column: str = "distance_m", by=None) -> pd.DataFrame:
     """Descriptive statistics of `column`, overall or grouped by `by`."""
 
     def stats(values: pd.Series) -> pd.Series:
@@ -374,25 +330,31 @@ def summarize_by_horizon(
     """Statistics per bin of time since the initialization of the segment."""
     horizon = errors["seconds_since_init"]
     if not horizon.notna().any():
-        return pd.DataFrame(columns=STATISTIC_COLUMNS, index=pd.Index([], name="horizon"))
-    edges = np.arange(0, np.ceil(horizon.max() / bin_width) * bin_width + bin_width, bin_width)
+        return pd.DataFrame(
+            columns=STATISTIC_COLUMNS, index=pd.Index([], name="horizon")
+        )
+    edges = np.arange(
+        0, np.ceil(horizon.max() / bin_width) * bin_width + bin_width, bin_width
+    )
     binned = errors.assign(horizon=pd.cut(horizon, edges, include_lowest=True))
     return summarize(binned, column=column, by="horizon")
 
 
-def summarize_segments(
-    segments: pd.DataFrame, errors: pd.DataFrame
-) -> pd.DataFrame:
+def summarize_segments(segments: pd.DataFrame, errors: pd.DataFrame) -> pd.DataFrame:
     """Per segment: optimization error with mean, max and last distance.
 
     The mean and max skip NaN distances (diverged simulations); the last
     distance is that of the last AIS point, so NaN if it has no valid simulated point.
     """
-    per_segment = errors.sort_values("t").groupby(["traj_id", "iteration"]).agg(
-        n_points=("distance_m", "size"),
-        mean_distance_m=("distance_m", "mean"),
-        max_distance_m=("distance_m", "max"),
-        last_distance_m=("distance_m", lambda distance: distance.iloc[-1]),
+    per_segment = (
+        errors.sort_values("t")
+        .groupby(["traj_id", "iteration"])
+        .agg(
+            n_points=("distance_m", "size"),
+            mean_distance_m=("distance_m", "mean"),
+            max_distance_m=("distance_m", "max"),
+            last_distance_m=("distance_m", lambda distance: distance.iloc[-1]),
+        )
     )
     return segments.merge(per_segment, on=["traj_id", "iteration"], how="left")
 
